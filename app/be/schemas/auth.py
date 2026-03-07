@@ -11,6 +11,15 @@ class LoginRequest(BaseModel):
     password: str = Field(..., min_length=1, description="User password")
 
 
+class RegisterRequest(BaseModel):
+    """Request body for registration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    email: EmailStr = Field(..., description="User email")
+    password: str = Field(..., min_length=8, description="User password")
+
+
 class RefreshTokenRequest(BaseModel):
     """Request body for token refresh."""
 

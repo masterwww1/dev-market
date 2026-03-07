@@ -1,5 +1,4 @@
 """TDD tests for B2Bmarket Authentication API."""
-import pytest
 from fastapi.testclient import TestClient
 from be.utils.password import hash_password
 from be.models.user import User
@@ -27,6 +26,41 @@ def test_login_success(client: TestClient, db_session) -> None:
     assert "refresh_token" in data
     assert data["token_type"] == "Bearer"
     assert data["user"]["email"] == "test@example.com"
+    assert data["user"]["role"] == "buyer"
+
+
+def test_register_success(client: TestClient, db_session) -> None:
+    """POST /api/auth/register creates a new buyer account."""
+    response = client.post(
+        "/api/auth/register",
+        json={"email": "newuser@example.com", "password": "password123"},
+    )
+    assert response.status_code == 201
+    data = response.json()
+    assert data["access_token"]
+    assert data["refresh_token"]
+    assert data["user"]["email"] == "newuser@example.com"
+    assert data["user"]["role"] == "buyer"
+
+    user = db_session.query(User).filter(User.email == "newuser@example.com").first()
+    assert user is not None
+    assert user.role == "buyer"
+
+
+def test_register_duplicate_email(client: TestClient) -> None:
+    """POST /api/auth/register rejects duplicate emails."""
+    first_response = client.post(
+        "/api/auth/register",
+        json={"email": "test@example.com", "password": "password123"},
+    )
+    assert first_response.status_code == 201
+
+    response = client.post(
+        "/api/auth/register",
+        json={"email": "test@example.com", "password": "password123"},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"] == "An account with this email already exists"
 
 
 def test_login_invalid_credentials(client: TestClient, db_session) -> None:
@@ -115,3 +149,4 @@ def test_verify_token(client: TestClient, db_session) -> None:
     data = response.json()
     assert data["valid"] is True
     assert data["user"]["email"] == "test@example.com"
+    assert data["user"]["role"] == "buyer"

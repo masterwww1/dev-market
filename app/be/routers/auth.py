@@ -12,17 +12,92 @@ from be.models.vendor import Vendor
 from be.schemas.auth import (
     LoginRequest,
     LoginResponse,
+    RegisterRequest,
     RefreshTokenRequest,
     RefreshTokenResponse,
     VerifyTokenRequest,
     VerifyTokenResponse,
 )
 from be.utils.jwt import create_access_token, create_refresh_token, verify_token, decode_token_without_verification
-from be.utils.password import verify_password, generate_salt
+from be.utils.password import verify_password, generate_salt, hash_password
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 log = logging.getLogger(__name__)
 settings = get_settings()
+
+
+def _build_user_payload(user: User, db: Session) -> dict:
+    user_data = {"id": user.id, "email": user.email, "role": user.role or "buyer"}
+    vendor = db.query(Vendor).filter(func.lower(Vendor.email) == user.email.lower()).first()
+    if vendor is not None:
+        user_data["vendor_id"] = vendor.id
+    return user_data
+
+
+def _build_login_response(user: User, db: Session, salt: str) -> LoginResponse:
+    token_payload = {
+        "sub": user.email,
+        "user_id": user.id,
+        "source": "EMAIL",
+    }
+    access_token = create_access_token(token_payload, salt)
+    refresh_token = create_refresh_token(token_payload, salt)
+    return LoginResponse(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        token_type="Bearer",
+        expires_in=900,
+        user=_build_user_payload(user, db),
+    )
+
+
+@router.post("/register", response_model=LoginResponse, status_code=status.HTTP_201_CREATED)
+def register(body: RegisterRequest, db: Session = Depends(get_db)) -> LoginResponse:
+    """
+    Register a new buyer account and immediately return auth tokens.
+    """
+    try:
+        log.info(f"📝 Registration attempt for email: {body.email}")
+
+        existing_user = (
+            db.query(User)
+            .filter(func.lower(User.email) == body.email.lower())
+            .first()
+        )
+        if existing_user:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account with this email already exists",
+            )
+
+        salt = generate_salt()
+        user = User(
+            email=body.email.lower(),
+            password_hash=hash_password(body.password),
+            salt=salt,
+            role="buyer",
+            status="ACTIVE",
+            active=True,
+        )
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+
+        log.info(f"✅ Registration successful for email: {body.email}, user_id: {user.id}")
+        return _build_login_response(user, db, salt)
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        log.error(
+            f"❌ Unexpected error during registration: {type(exc).__name__}: {str(exc)}",
+            exc_info=True,
+        )
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Registration error: {str(exc)}" if settings.DEBUG else "An error occurred during registration",
+        )
 
 
 @router.post("/login", response_model=LoginResponse, status_code=status.HTTP_200_OK)
@@ -110,13 +185,7 @@ def login(body: LoginRequest, db: Session = Depends(get_db)) -> LoginResponse:
 
         # Create tokens
         try:
-            token_payload = {
-                "sub": user.email,
-                "user_id": user.id,
-                "source": "EMAIL",
-            }
-            access_token = create_access_token(token_payload, salt)
-            refresh_token = create_refresh_token(token_payload, salt)
+            response = _build_login_response(user, db, salt)
         except Exception as token_error:
             log.error(f"❌ Token creation error: {type(token_error).__name__}: {str(token_error)}", exc_info=True)
             raise HTTPException(
@@ -125,18 +194,7 @@ def login(body: LoginRequest, db: Session = Depends(get_db)) -> LoginResponse:
             )
 
         log.info(f"✅ Login successful for email: {body.email}, user_id: {user.id}")
-        user_data = {"id": user.id, "email": user.email}
-        # Match vendor by email (unique) so frontend knows if user is a vendor
-        vendor = db.query(Vendor).filter(func.lower(Vendor.email) == user.email.lower()).first()
-        if vendor is not None:
-            user_data["vendor_id"] = vendor.id
-        return LoginResponse(
-            access_token=access_token,
-            refresh_token=refresh_token,
-            token_type="Bearer",
-            expires_in=900,  # 15 minutes in seconds
-            user=user_data,
-        )
+        return response
     except HTTPException:
         # Re-raise HTTP exceptions (they're already logged)
         raise
@@ -291,13 +349,9 @@ def verify_token_endpoint(body: VerifyTokenRequest, db: Session = Depends(get_db
             payload={},
         )
 
-    user_data = {"id": user.id, "email": user.email}
-    vendor = db.query(Vendor).filter(func.lower(Vendor.email) == user.email.lower()).first()
-    if vendor is not None:
-        user_data["vendor_id"] = vendor.id
     return VerifyTokenResponse(
         valid=True,
-        user=user_data,
+        user=_build_user_payload(user, db),
         payload={
             "sub": decoded.get("sub"),
             "user_id": decoded.get("user_id"),
